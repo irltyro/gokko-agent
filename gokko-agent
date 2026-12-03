@@ -1,0 +1,1015 @@
+#!/usr/bin/env python3
+"""gokko-agent — one-command installer/updater for the OpenCode Agent menu.
+
+The mod adds an «Агент» button to the default Gokko menu bar:
+  * live OpenCode status (works / free / unavailable),
+  * the current action in one short line,
+  * the file/folder being used, clickable to reveal it in the file manager.
+
+The script is self-contained: the Python helper is embedded (gzip+base64).
+It patches the Gokko source and the currently active RyoStore view, so it
+survives Gokko updates.  `auto-install` adds two light systemd user units: an
+event-driven `.path` watcher that re-applies the patch the moment Gokko
+changes, and a 10-minute safety timer.  The shell is reloaded only when the
+files really changed.
+
+Usage:
+  gokko-agent install              install/refresh everything + auto-patch units
+  gokko-agent apply                patch now (used by systemd)
+  gokko-agent status               show where the mod is and whether it is applied
+  gokko-agent auto-install         only install/enable the systemd units
+  gokko-agent auto-remove          disable/remove the systemd units
+  gokko-agent uninstall            remove the mod (restore/or strip the QML)
+  gokko-agent doctor               check paths and anchors without writing
+
+Options:
+  --source PATH    patch a specific MacBar.qml (default: auto-detected Gokko)
+  --store PATH     patch a specific store view MacBar.qml (default: auto)
+  --no-store       do not touch the active RyoStore view
+  --no-reload      do not run `ryoku reload`
+  --no-auto        do not install/enable the auto-patch units (`install`)
+  --dry-run        print what would change, write nothing
+  --quiet          only print errors
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import gzip
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+APP = "gokko-agent"
+HOME = Path.home()
+
+SOURCE_CANDIDATES = [
+    Path(os.environ.get("GOKKO_MACBAR", "")).expanduser() if os.environ.get("GOKKO_MACBAR") else None,
+    HOME / ".local/share/ryoku/barstyles/gokko/upstream/MacBar.qml",
+    HOME / ".local/share/ryoku/barstyles/gokko/MacBar.qml",
+    Path("/usr/share/ryoku/barstyles/gokko/upstream/MacBar.qml"),
+]
+STORE_ROOT = HOME / ".local/state/ryoku/store"
+BARSTYLES_JSON = STORE_ROOT / "barstyles.json"
+HELPER = HOME / ".config/macbar/agent-status.py"
+STATE_DIR = HOME / ".local/share/gokko-agent"
+BACKUP = STATE_DIR / "pristine-MacBar.qml"
+SYSTEMD_DIR = HOME / ".config/systemd/user"
+SERVICE = SYSTEMD_DIR / "gokko-agent.service"
+TIMER = SYSTEMD_DIR / "gokko-agent.timer"
+PATH_UNIT = SYSTEMD_DIR / "gokko-agent.path"
+
+# Filled by the build step at the bottom of this file.
+HELPER_B64 = (
+    "H4sIAAAAAAAC/+19bZMcx3Hm9/0V7ZZDnKF7ZgHwRbqV1w4QBElIxIu5sHQ6EB71zvTsNndmetjdg90FBAUI6oUKyqLlU5wvfHfy"
+    "6XTh++AvCxAwlwCxiNAv2P0L+iV+Muulq7qre2YA0qe4OAa4M9NdmZVVlZWVmZWV9bU/WZ1l6epmPFmNJje86X6+nUxeWvF9/51o"
+    "mqS5t7sd5l6+HXmXp9HkXDKIvHArmuRenHmDJJ5sBd4wSbnAm8nOTuL5x393/Onxw+MnJ3d9bxxNZt2VlcuT0T4XGSX9cFRgOnvl"
+    "AuHpJ5M87OfRoOtdSrw82YkmgddPowHqicNR4E3TZDzNvSRdGUdZhvq9PNpjEtIoHOA5SsQTIPiW994sA7lJMvImIQp74WRANcep"
+    "F6ZbM9CTZyDotSiLB3hLNGV5mM+yVRAQJ6iXHm1Ho2mUAjn1gCg1jEcRVTRMRoNItLc/S1PgW+Ha0K6Rt5ukO5m3G+fbgZclXOj3"
+    "/1L0x+8fc4eg7AS4b0ToihitmBQVjMMJWpeCwovROEn3vc3ZYCvK17xkAkK3QU1nFN+IBtQjfXRFAIRhNkNXeRilH5054118zXtn"
+    "Y8Nb9X700sv4sXIjTvNZOOp6V6ldYTpA7VNvMxolu97WLExDdBs6AnQQVRNQlXpbKV5OQ3TkmVOnCCOeTrx46IUrw1mO2rz+djjZ"
+    "4v4IURAsM0q2YhrafjIec5enMXVv0iVOWlnJ0/01z/uatxNFU26tREwDG2eRqCCZ5TQqXraf5dF4sOLhv3jMTJhGWTJL+9EKP+xR"
+    "E9YZx4ve6VNnXpYf4mWWDPPA63Fb1zVkF92YjuJxnLf0o3fevnDxwtXe2Y22gMzBIlEOIK4A7ZVIDCwE0rtw6Y0Lly5c/b4XjUD7"
+    "OJ60CEDWKXARMBHSAIzOE0X+QtW8xqD0nwbJGqgOvJYEVFW3V6K9foSZ0rrA/XY+TZM08L4bjmaR/H55g7+0eTimabg1Dte8SYKB"
+    "o5HvgDMw7NEQczpnasAG2cqKHIbNMItefVn92s7zabc/imkOyEfvZclEfU+yFT166lu2PYr21I88HkcrQ3CAN0tHo3izOw1T9Kd8"
+    "+/4syaPAm03Ul3SUTUdxvrKycf6d7144dx7jlGRd4r5utDcF082yKG35P1rtspRZpXkdrSaQNX3ImlW8vBGj+4hEv71y7uy5txpQ"
+    "9MP+drQ6DvubYbrKAq8zwoRQ0G+8c37jrd7FDSA4/cop8KHJ21TQ25kkuxOWLRBW25BUo2SyBWEaidlOkg8vRyN07sogGvKIj25E"
+    "PQjiVlswAmbOlbi/gylGcgWi1lON8VAqhHRoJSRYJxEk5cDbFCL23NsXvCEQb4b9nXZXTBia+4MQEmXyQuZdOXv1LW+WQSgAFjSQ"
+    "hCOR5emeA/YApMb9bRYKmN0QL4xoNw2nUxZ/EDfDMB5letaiIInglOToDRJWEQRiC7M7I8qnSZbHE24xiCJUV9JoKAVpFo2GHV4E"
+    "4gk1ZBajwmGcZjmL4wm3x6MGQaIw/V3VQaaQyLZneTwSLQbdg3iAzs8wRNf0vMJoY5WL02RC8qDlX75y/tK5y6+f77124ZLfDsxy"
+    "Lq7QzETLpfphwgkSutx3Lb9c4jr/peVSk0fSv6C1EACQH0UZEqiKojijhaKlX7bV27BPC0LxIqCH/7F3+TvtAqsQLZDgRqUrxsOC"
+    "YsmV4TRuQcJgnaHJiqFef6l7qmBPk9eqa9QPNLsCzQ/ECtn60Tde8cbAdwafF19rd8tjONuUS5sYR1o4TKk4G5F8Lkp109mkZbXv"
+    "mjWTAs9H5X7gvUjNuB5YRSG0aTXroV1TNO1qOovsAqRluB7LvpCfJaTbUX9n/Y0QS0PxQiwKSjhLGRyY7bgqcJ3fm8ZYzdtmo3lo"
+    "LqF31coi+qEr3nAH/8m6d6oepNSJ/JIEGaZ7OMhaEl2WD0CATam5clzdn0Zy7XDWJDiGFoUesQ1xaw3biKlPSgsVWvMgFXhmkywI"
+    "R6TS7XsY1wkJDhLbEBPgG2YbrFSyx6qyzZvONkcxBA+pM5n31++8zXODVjAI0AFNNXMR+BYtZ3HfC2eQfSQARV+xKrYH2mjWsxJZ"
+    "MPIPSOXUCjFxPyqC8KKymS2TrD5n8UpIWnLtCjxGiAau+7N82Pmmj3mcQT+bDEaRPV8lyeB6PWQtUa6ty2FtpFmRpy3VQJZueAy8"
+    "EDe+3+5CmqbxtOWv+gWc7hoHsHqnMbhZeBkOkew7SXKiuCvWHuqblk9sI2qit6ruejRTXrbWtVbQwpe2WQEX6G5j2aEhbJgbZG0A"
+    "kVBtupuvviyGulWI7zXf+zNNUrsr36txa3cHkXgQZv049jUVgoIM8gAsBDWQ25j5BSlY8SYRWx2o31Cmum9dvXpl45x+27LbEkjM"
+    "JC+DsiySowThs2A9z1ON1pclKC9QBp8VvUBvhLYMRuLeVNPNnCYFoZBt78+gidqi3X/z/FW/JIqF/ms924YAidJs/ZZ/FlM7SeOb"
+    "IeH01zz/NZ7xNJ7SyvTP9omh6R00mxFsGCq6ymre7bL8lmvQNJlkNB8Ncsm4kC9aRdnNBIJsXYN0SbIZr4UkF6+EEUpyHFaNc8HW"
+    "HOsW4lTXAlO0PPznuTCa0DBlh1A2oSs6x6k/SrjJQvgTKT2IwgyvMqXGGj2mFwd/FX9XZcliysQZ64iTftRSUIE3iPu50HIcr4Ws"
+    "gh4TQsnyIP3zakNUWVPTISKu+ZKALsH5161WSEdD1pJlevGgWMAuRbtkJkEkxERP7qnSHinka94ZDxY0ViFQy/6JIa8Xu1CkYYMD"
+    "BJa9VnzYvCEJzF9aQg7rKqEjhMNoXYlfV1/q5g6tXl29JTDfXpXE/SXbketnvg4pFqXrcH/0v55DYq/rZgiC/q+PhqRXjAqmaKcD"
+    "IRKO6asscuH1dZrDpb7SA5hC4o43obNPw30aTENhJbOuMNJScsEIGw3uGtZfyUIhxSSBsjpIMKK0mAxReptcOU/gyHlwfHTywcnd"
+    "kw+Pn5Jb5/ePu841H9r3ONyJBjBjWkp5xw8SrS02PtFD0R6a2Et2WMdsO9QFLoh27/pLaAwsFQaz8VS1P5DFCAc5i3q8Ugkd1ZIZ"
+    "UmSsWQqCmhXosB5btS38kV1ao+VIshemWNJZq+N8WVqHwbK6awRDkwtRPBE8zEwBgmndTobDEQxTvx49So/JI2WhmE3JvBr47RoK"
+    "GAg+HFjN8KECLm9LBWgXfhiB8i885WloUoW40mu6wuugBEjMCSbLyKFkI611g/qQZilJhZfPqBElxyoa7fnd9+DeZXnEJZUeKdSt"
+    "dttEL7yx4BGMPX1ve3++LhCLRZ+eXVuTTzre6euYvP4f7vyzMjNJ+eKJQbPEJoTqZ+1BVc/ahfr03/VfcOi2kiw17TR6QRsIZeRS"
+    "H5E09EdROBFN1QuXMIrnd4XAQIZ5T7iRW7BZNgNP2EDaGyPQskmxXmqzySNcIJG2B4yWlt8l2dft+lUOV7gVPI0AwbXBOmderRb3"
+    "bxFlt71bVOja2plXrt/mcagtc1v1D7e8Fw7h4mmRIgxj7EV2sUuiyK0RB56ytODnHsMZhBWNC7ct14YqVLjoY3DEae/Pmf4ygEEb"
+    "v7rGha9bY+SbUgo6oSIx24mn66cNElXV5H+Ht3EgCl6jcmvXHVQScTQo9MOyWDp+PYkV0r7m/eHXd/BPePlXBf+JXYZMvvpj/rfy"
+    "xoW3z/fOnrt64fIl8nneEuvpKCO9+fi3x19gSbx7cuf48OSud/Lj44Pjz48fn3wsVXU/uhkuVm5vsXLQRwdc8L+e/Pz4obvIvAJQ"
+    "1yNXZbSw38HS/ogWePrmYZU/wP9Hx48ULGwEBv0/BIKXZg2qzOYCZUZQXeYWwi5QNLcQWTyO1kBdOTj5GYo+Pj7SMMcHug/gv3VB"
+    "PUJjoeic/NQBs4U9MatrqWsEyIOTD/VILlYs3ZpfJlykTH9nfqHdvmgrOsToSB5vGtzjQ1UQQoFL/hNeHBzfF3xxF6reIyqt69wV"
+    "df5PlPns+B5K3VE4K2Xfe7+m6Lc3Ll9ShfbrCn3/7MW3NW1YuOWQHYE771IxcGtdU2aTWGD9nYWRugUPHhcF85SL/Xfep/ykphn9"
+    "maj7708+BqqHIFOio55+zExj1D2Ih0PZ46Ifnxwf4u9BzYTsj6dLlMaa2d/Wo3QI/i0IpwmLrviZnkE7ULtVp4HoB3j9K1kO/z8y"
+    "+HGsSv6OSqHCAmO5pKNYZereEBTiJXUXaAR/uidwXzT+H0HgU3NMyxJj4mgHhuiDk48xAAZ9/e1xMqgM6fFT2bkHnmXFHBRgUO+r"
+    "YPdJAgDiIZr6i5OfGhIkmclhKJFUopu0aae0Beqj48+JEKaqKm9ovWTI3zDxDyUVmkUPj586oAYz11y/w1OLhuGOLjjUTHQECvBG"
+    "tZmKEVlHLEWpvw5B7qPjh4X0TPWEvUeN0iLFQy/cOfkJM/DR8RcK4GY8lUxD7ERz5j6GTfF4AVNMXgWBKlD3YlDfuLkcVePBK9ls"
+    "7Oqun+DjIz2C2+HpBcudeeXVRUoKh6tm+wcG2/OsegL++7jo7r095wp3j4YePz8ulsI9Mn3nlb29snLp/NXvXX7nO1W1ZgqTtYYt"
+    "MAz4OPmFbm7mZusj5tRD9hdAkp18ogAmUV4/GWqh4qkbwKIlHsIvN4y3Fig6GcMFyOX+B7EWlzswBW4Z9W4/HzWU/17ceSMuCjso"
+    "sEpswpJA0Ey+3Yz1NVVMS93hTjwaWUL1EYTBL1nH0VOcevCoGCC5TDCLWaVR4ydCVdjYeEuXr5HEXE50S7HEpdn+RGoVNGonP2F+"
+    "oZXrM4cQL3h0Mg7VgD5iTjdXcbvnB3EdK75+aUPjy0ZJsjObzi9Jzv35pXJs4kcp3PxRvXQkYfIRkV3oB7IvHMWfCm1F449GmAfz"
+    "C2OSbnx/4+r5i445mtWC0yMsUg/Fuqg1BodKapbU5eJBMlygnObE3/AyQaN4wAtlwb81FTwzJAGGzwibJ9MaA+H4U2a+z0z1YXu5"
+    "4pvLFR8q28s5+AfHX5x8YslYOC2T1Clo77Ja9ZRlwYGy2DQ73ogHcdjJxrGLNuj1rEuQvky8fLcAxI5i3wUD9ErHLlSWK+cuFHCz"
+    "bNMB99cbr3VcsAXc5mjHRaPSOQ4LwbkTDxYqORzEmQunoQTdpTEpQA8Ki3M2yaUSeERhi/bKzKW1jlIU/g0KfjEfYEo7iK4mQMNm"
+    "jv680E1m5B9yL2eH3IkYfcPA205COdZuqULaK9pOLw4Y+LGxwg6eEVAGK3YQuDnavymo/Tvm/MeldYDtJcd0UBgQ8cDQ/8Bd8aEY"
+    "FLUoPAbUvx7fK6CEs7eDXZwdzL4O7bmQRiV15XuggMjVmvInaBhWIItF+h2OcqsD+Yh7+8emcrWV73RkxTGUjUZ4tP5R2SbcQjgj"
+    "wsC2sqqN8USrAJghJszObhrnkVBtXlkAzvvO6+ddsK8uCTsgsMXoxDp18fzrF85Wl6nNNN7azidw9ChVxzKxaVQeSUNMy7vdqass"
+    "eOY++aUKC3iRUpgQe1E6H9ko3I9ShfB32k40DODHAH/IrdbTc3t/mk7DqQv/ERkfhktld3d3bqFwkULZaJZOlRfCMga55GM5Or8o"
+    "VI0s45hEy5AiW/WJslUrfo5xiFjmHcXW3BX3eHkx7K5Dlgfi5b8Kdb2wVcA5cC7nz4FhOBxPo61mBF9Ia0EL7r3BVoe237Q4fgRh"
+    "87GtGByyo6ZSHzzc8XC/g6V2oNVlkj6fGfBgmPti+xNVPy5j2B0hgnO671ae73skuqAIG6Y3ACjEvOrcrBaFsTKlbfNay1ZDmOzJ"
+    "cYzurpCehANy85K2aYDE0nRdHAh6xrIgy0NMwkmyJMg47qdLwJAQu7BxrirDOJi1UdumVY30NnM1psiCpYEQHp1GcbY0HGJ6XSrF"
+    "Ebf6wyq7i9MiSwIhFlh5X0sSqgYgHMVh1mDfSh3hwDRTRIy/1gM+lZgNR+sTcPrh8aeaKvjs6vpLeIpg+FrtHi5cHMKzzkpj/eQx"
+    "PzRanI0iaWT9F/iYf1WIVFIZnFq48IwW6hSChN1bEgdS5Dxgbf0XhWiIpB/uN+xr0g7Wv6VRIQOpMGpn0VKNGVJ4xKIQ5E+6fPlK"
+    "79zlixfPXnrdmD79gQhc4VCW2UR+YWoCVQm+rNGfW/TnNr9H2Du/p9hlf5CIvxMuGjEIVSmjXbAhFvXM3ef+eCB2YrEDSlqh3Kmk"
+    "EGgKh+eNTXMzlIuq7WfXTud158414bvWOX2dt9QZudpSVyHs44HYwKYts0DsigVy4yuQe1uB3L4K5IaUCC5yBm0O7YVC7U8blVG4"
+    "hvD3N2Kp2wioQyk2BhpR1u0Y1KEUrvMlqFRupHoa3dhwSi2jAxnreLvfUiOOUU05tiod8sdQ/Oro8hiHCoe057b71gtFy18QAY6q"
+    "fmaNF1QrXrjtagcThm2TgHdEBCcQXxXtydJ+hQNPXS8IG2S5k0N1AQptoPgW17aMb7HRDV+yc1mf8c0gAaqQyKRPRG+CPmdUgA6q"
+    "gC50C2Vv+/WhGcBxm0mhxjIJ1J7yeNM2Jdfsd2JfD5GLj8yNTNnpPNdpNssWWnudavOmwrIkaTV+ConhuEUdH1PiEUD6nb2CNI6a"
+    "2RvyAwnMT26aj5ydt+AOiF1z39UpFtLfLYxQguhhMH8LIbwV50r4muErOOCBHhIhJqeuq6ASW07CcB9Fer3Q+2WzrH4P4khsTeEB"
+    "KxxUuxEXbWy92qvoofD8FPsLxI0lWBzkdILKGunnL8swiCfbrQskgJ5GP8zi4UAYGf+ZtfgjyXZ1pelEaSzUkF+TuWfqQo7i05n0"
+    "+JPSW7FjKz1gg0rn6j+wiWHslzeCDSO1F+1wgtwXjjZtwEqlhVZyYSmJfXNjA4BkkrBQD1WPH39uQdMBo0Tuxbv3QVS1WkOWVnis"
+    "d82XANvEGWG9y1vyoToah6ivLaXrWX5pZ+k00l4rRdM99lCa1qMLEFMk01YJHCk/W2CkEHocFc7KRy6LvAk2V6E4f88TsM4BX9nv"
+    "kfDjROrAbmtAFjBAchn78luuyAhE+dSeH3rTz424NFnjSZy7tuzn8t3mKKzz3N4XENKxfWRC1UQCGfIEbreyPJltInxhJnf+HQZ/"
+    "UcCAokOyOqzLAaTfWzMRQZ/aA/EBu64X6Qvo3G5BKV+IoretGFkS8xwZDOoDN4nUDyqaVLiF4ZNzrStw2MWT51HlxcLEaOTCJFCa"
+    "CxOih0iZcgR++p2ZUBepiB3gzECkllAkJ+OkUNTTxRIssYqqO6cVOUMcusNj6AK3qIRQUbisSVKGY6LlxVIc/oPmShHOpiQRwQem"
+    "1+OXPK/v2jOTjhlwQ2r28p/yDgasfMMP74TvkAn2PEhoa6Ruo4s3RlgLsIiPs444cF1n1AsXzyFHVElHs7mfUEYGtRlsOqjHxlOd"
+    "tzLkHkUJAR0Kr4VHefLmfl5LAUtoE8dvhfeTI5y0oD46+Qgtusce+zpM41Duf/2Kl9hH9h57eTtFbjdpIBWFtyholfmM3R6X+6aW"
+    "bpyo6NBaE6Z5Bd3cXaFGbYzC4oTn7CEHuX5cSwMFJtewsVSoyLCV+1aWrCOjBZKFTtryTK2YI+LxNRQSE59Mnqyi/Mq2V3bCbAVA"
+    "bjrXboWXl++5XVrSL2pVcLOcmDBSLSipU3NmC7ZoNaxQSJaBdkYhSwFnETiI82o8q13w9ophGvOQqIVKy3Z6Wnuc4JaQ39JqFbKc"
+    "xTajxFkPm1lXymZYSU0vCjO7Hqrg/vfgHMU2a82auNxyteiKw7bksGTFdjpIA4QMOs1292/ZZflAzL7PKIiQxMmnok1Wlxm1NkMZ"
+    "NG1WaNpErNQ8iiyJIBAflnamG2lbCL50nMTe3ZFAy9Zh7fl/rDgCu6A7OCpY9XuqEx+jkF2elo8C58t2wRxtt97k0pkEy0x3toDK"
+    "PmHiYCYUE62i8loT2tniQ1FnTpW5i7xyRCYRIcglstQTVJ/tC+7N9o0vMxBVGWHnNr4dK1HwD1ywukoHJkNdJx+JdnsJ2LgBduha"
+    "eQQKa9Cpe9xj7qxyTo2GjbRAfc7SRm1pc20OZ29jfXXljRpnjaNhEfxYbs5SVArFyH7uxvh+M8aaLqe5VXR6vxGHaTNBJfjbk48M"
+    "RMSFJUnv2rotyluiHmtjnia9efN7Ef+a6VtGwhefU8LkHSxw5gmuqhdOWst8Irhihxs9bicfYENfquO1w14Cmc6Uy2RRCBGEUxe5"
+    "Y5obpQGp4NlKw0EDomqcVaEhYedN+oUcwqJcuF4prQDcljkszIEbTHifYh+7838kg/bv1nXxZJg8Y9eR1/7m/pRDdP5IOq2Zb7+E"
+    "PrvtyICim6x9z3UthFYejZqbJCogtyUwLuLVqci4eepEje5w+pv8iGvmSdHQioYRqenAJgZruzR/ouO2VHdqdkWwcOTTcOdL3Bmp"
+    "49I3RE22OW8WtvvDUbyWm12om9jYUX6kgpfsHnZRURsE6ihcIxkcJR2Txy61tKtSgSt35QTRVl/Wci1dCC092qCB4yD6/JfmsMGR"
+    "9fOoQUX8TH79gA8PKsdYs+6O+efSHx2oDENNt0XyV2AyZsDb9vzId6nzc/VGjV1yZFCsS/zVX8xIWKANHGJAzFlsxfeRcyHX43n6"
+    "uso/IEaAvL7WwBYwWXX10aFGjujnu+IonuWjEjsSlChS72VYO3YiVIwCOytr0CC6UVMT3nT4AM4d4e2pLEH1nimvCQ7ZQ2pPuzwy"
+    "Aq6KLcUkHUv3zv/m7YcvOPDc2BMrg92uONpET4tZzN8DmgRVwm+Jt9J3I8ZUsnm18GQ6ph56xDsiT2llKPOIGMgq0zWOa4Wdo72o"
+    "Txy852RgN12O6aF0oE2LcRvwvDab2O2ba8CgZu2M4NzZZSH4FS56V7jCjlMNalz+GgFrF8JGqJolrgJje5rpKNDNyD2F3TLJEUfw"
+    "a4Y8mCPPdMygPHShTu7NF+WLLvyN4EtrjZWe+yqVR8fQLjL8y3T+s+qQfbQv+RInU/2i8Q5Sx3dqVo5igfpf8mB4IYwJbjEdrrEG"
+    "juuoWSbKVVBEvAy2/2989PRuDS3DcdMyUi49iXYdoQGNVNdPQgnmEhZ1Ao1B6Egpn1M4NA7lzZ99peq0nFlas+VOUWrtl8p6KidD"
+    "dcfjzaTDh+coMQc9+8IWOw3M92ZixWjUMjfVUDOE9fzaAHSj9gCvTVEzA9pltyROkyWYhGV4CABODlqaD0Bb217ZHZzAWcoXsWlk"
+    "QSgjHRmoa6vKhXQUkS2GXj3PcwPqnkV7pk2XZwKcqnQEC6oi8kgxEo+KZM41FfLponuNCviN4syGFcBddwRDA3JaQbqno4EXjWQ8"
+    "ZvDhFLEIis/+kWMOn0reUoCi7ZVe2u9J6PpgCJbcHKLBrq8qpopaXzCuYJMapd4QJrBqRdHbhbJuMGPfpRjT2To+96pPuajxFXaH"
+    "jYeYmb8hNfJAbpp1sTq5VnyXAaKjtRlJ+3ZJ6a5CyG4yPQ+1G4DPMD8jny96KR5MF+ujb28s3D/ooPf4CER3LD/78hNRSO2vrOMu"
+    "Gan9B0l/J0qfy1XjWOKmWW1GMXbsfs6ZxUpBTPULUBXSCm0gK1ECImT7SO2a358Dhwi9auK1Yje7AquPWM7zOqjznJ85w4o52wcF"
+    "pRmRTG6AphBmJ0g8puzD7uNssrjd5fOjZ+b0oTMD1hyQhcKamnFg1Z9G/XwhJitFkeMKkqhG/Ton3zpCmUgAKODGZVsWqi7PKi8L"
+    "8+cTtokOHLUW/imVg6t+aGogm/m6Bmia1SUMuiOsOASK1YDWz4QagMU4oApcWQZlZ/NCqNSkoHFo28uqfy4xIA1wIUB3ZptRTSjS"
+    "MwpPrf+WU3aQIvYhx1d/7H0H1aZIn4PpbpphSF6/X5cQ7wuZZOjHQqOzYtCiUZS7nD1mrTYA+Qg3dVI2wSHWwWIX2ByR+5Qnx8GC"
+    "wv1pyfnp46644oBpOardRU5K4VuzvM6R84Djv4k6K+o7w+nUSB4AppDUj7gl90qnN0r1NdsdVYY1xldxGiVaqOG0xlNYFMOBQAqR"
+    "LLE+MMyZ8YFCTJ6Ug852on2+EqQJV1O2DESNvoW2jCBHC6QydrYJZ31MbRUdYsHjnPIFNSEsLR1fyEM44hSDEQEjbkpYCpfsuAIH"
+    "dhVwqcoyOJzJgjQ+yltMtyY0dljF2qh2FLgw4asfnMfvrCAfPWHnjWcDRxUFBVO/n7n4+bkZgi3QJyJVZdHWeNpfdgIYeE5+WWBi"
+    "P/cS7KDRlMIinWvOX82QeIRvTlO9lO4jsduXuMQsFKj+DlVa0hbT2nM1KL3B780I8tlmTeYJxu29hfemf4vuyHFnoEUkSJUe2C6o"
+    "sc5XWi4NfSpKa5MelHObVtOJygCmSKrxLl1BZKnBggH1/lF52diF+2ChPDkLODnLbauN2nkkXRVH4jhbCXZ5pygDqwVJ3Yz0rIxp"
+    "6NZ0O5tzFvGE5IMeinXUtbGOvfUZJ0vIZ7HItZDS+fWFNvzqcdK1YJysADebunfn3cft6jGq626Ke0wyJ16HKv4BO4sOG5DDxxON"
+    "RFIFfHEjJpeFZa+yl0iwfgl1k5QqSsqTalC/kKNvO3EegSYFBOml6iLzExGZL67gKzxUEsrlCDFPAaNbhEVFoY63JFDZD1ICEJu7"
+    "T8BaR7TBK3eZcH9YzXpUSptwQRDMOStcORIWWo2t9MvWwSxOUWss96XaL/uOTluMiqr7wT7pX5ol5dmH6/T0gEdbdJGy6i/5U83/"
+    "aEtc2xFPe1PKTbKnC5jnBPGs/koTITHWqZC6ZEPc6kn7+Vq2qDh+dTOSEYuydr1RO9aQiqKWDjSdShesJ7+9JL7KZBS+uApWHA4i"
+    "H2ehOlmWLpc1PMDi7hed94BfG75l+/ViLCScA5z0knI7qzumiXXK4Q90rLSC08hYQH3XruSXUOdPq6CVo6lOBMVpnSqG6kmeCgox"
+    "GmEf10lz5G+4zyMRpnwIYhrvhLNUZNKJb0YuAe0KRnPXMlShcA7Hqx3B6IYvRZVTEGkRrhzoEFwusuOgtCHY3V0hBZ1QJ8jP/TDl"
+    "Ptp0hpHVRubVdDl2d7iDp8z6M87GMk1wwZ3Lo++OeXHyA2/kV1nB2t93ArqgGkDEcoirtzhiUH1BNMx7Ia+PUSbmN4XJjfhdd1V8"
+    "3+X3N6xOtLIYKWQCR7smr0htTu17vO/0SB3DKUnnhgi2SvOE816MzIBmiIOpqv59Z+9KN1a1i0v+rRpuqROXdZzSiI1YVcRgI9td"
+    "DSfPbZDaDn3GGDRNTIqzPJyCa4RR/yYP+/6UhVCUcUQf6XH5/ijiHwuu+/b+kK4LuRUQ+0Fdl1KGVDG0KQIRaPuceDWRX/owobc6"
+    "Mj7QVWdjvGC5q6RjqdpXJY+Te7Te5x2r9wubtUpPYeQ7h4qt22rtltHrBNT3VFdgy6aJW6KklIDRETJZ0mPd7SZd0bVWmDqks9pd"
+    "dvAur5mZQhTZcMiJsmYnO7rhizutoAPxWdDv6t81Mmqh7IqVDrL1Pq1UcWPFNcF1e3jCBf3AOIGopysv8R24Fv2FbSx9VPrQeeDM"
+    "mlmUJoZmKv+9KT6Gsfgc0Mv2mitxVEPfVXd+mf07robOkT+246DUO8JonOEWSjrCHVDaUPpVK2r04W7jHI08IOjkJ4FfZp/mLWQ+"
+    "QRwsbuuWD5eWsJu3hjnuAXWnLaSODyzQa3h+vTwNS7d3VG0J+z3jKKGw7xaoYLBfuxBYSZ8r8NZbJ7iRbrUKbbwsgKv3rbN51JMz"
+    "M2tJ+aDSxMhbsq8J6M3ZsPjBt8OSaSR5Al9PCeNrm+6oi+VlfDZCccE9333Mj6/F183JwzjtWYM6u9icQuRDq7/dtl5RT2yTDBCk"
+    "kFHUiun3KRIlugZxYSRy6/nvvlvWuRwN0di9P0PUq/UIqZKQfXwWrdgU8Dx4ARPsBf+FEn6Fu7+9cKMWrFa0zjpo/vWvg4a4bTTe"
+    "ev3DH/Lr8s2pdL22pMWX8hjk6Ysy22XCCw6wSD6zYE/53/qh/xWRMKfXajrdAF2QEjmJrlFxdp3wl3gip4u8tPw6Jtj5S9/tnd3Y"
+    "uPDmJb7GuytN9lbq/821s53/FHZu9q7LL6c6/6F3/cX1dzde/NMihZPLCbJW9nDQU8vLISZgaX+B3TuF70M/hydDPrbcIeo6ULwV"
+    "mjW2oPgYVaK+ZfkAXVOeUIou24+i3xaU8XTVnpjGizH5NuSpvH++0oDFapbtkWiEL4zNjg6fE+nEhl8sEt6xcPAeFGjqXem8ceSC"
+    "XKxy12zQPctLMmfnDVkfphBFckvQNRdkdybbs6kwzuMRsHARebplNsEIDKHsLzUIddTw6RvUyvvaS+DTHnoWwGp8aFTjDNcPEVt6"
+    "0r/IY20EsYksvpzCF1FrjmF/jn6VQypSXjx/DxVTGddyYz+cG/p8WDcRdbDjvClY7sGr25ahHGoVx1pO5S9aYPj2YfXWdJTKZwuZ"
+    "sy4NlASclDKcl6lJX7D9swxSQCsZZXheWREz016vNfeY6IRC7JU9yCYR4pVTBRevVpbsjPItvFA0k9GMCWpRJ9Gt8NjvhyOLdk1F"
+    "EVx0/pVczwtSzomezyBUKWwMdmvKP8M04nujs653eTLa92ZI9OvliUe33nqhuLKeiUvYcbjzLeAi0rdnZEbh9YDpl11NSxDuW8En"
+    "Lo8iXkLL0mRs6ddeuIkDX11xya8jgfniubsDme8xUFfAkq0lvugbXwO+0zUQt7YGIo9xIO5TDfiq1IDvQg3kZaeBvMWUPb3sAZnl"
+    "1hWjgbg7NFCXggYqA3ig8nbrU7Y6s3TAV2kG6p5M6/bLQOXmDuS9lYG8hTLgeyUDkQc5EPc5BuqaxoBvXrTvVAyKaxMD82bEQF9+"
+    "GIh7DYPi2sJA3lthX0gRyFsmAnF1RCDvgwjUJQ+BedFJoG8wCYqrSOx7RQJ1d10gbryjj/cxuaOXCk9e1afHq1lBGzvpRFvqLewt"
+    "YbkqJ2ORtZ4FXo8Y3bpzXd76bl7Grq56f+Fd3041SWWrYlGbuPTaUkxoFNdWV60EIqK62YQVfb4f/to31qSxKV+qW+Rx/wMm6I0w"
+    "zVr2I8zQVFwtbwcZ4olO0Q9RcyMymivy8q/7ihjf99+Rwg3/NlkyITv3HnYGMH/lRfJ87TzkRTThGQ/H+UyI9Yz7A0Zh11ehH0Y/"
+    "mr28RP8xStlQylSXiTZWOk+VEdo2nS8EnQmfPO7vDlrtgAs6u3QCPyYTV5QgJU/3LlpfqdXsXdcN8GK5pbFWi5ujr98gYUp9SOVW"
+    "kcxtEKUQrgyrV2VKGAvxDN7pCs/GOxF2gyiXPctnltRyZCGZt0KKxWCkcncf4hnp7xGost/1vkeDltGd8+FoRSjEUt5zKwOPrASm"
+    "IY22ZqMwlTL+Bj+TBLbAzF4HCdPxqHOO0Le7qkUrwhhAhGJPHjJ1DMUiCoGliBj9Pm9ft25v16kIYDPJrXpl26NoT2oaQFOgjvb6"
+    "EU6mf5e4+HyaJmkNfGnH2KDKof5X6GrYYC47YgfN4eAi/gp5nXI2HY35X8QrF8NVcYxIUKqhmIMY8JZ44VC1rbEXpeab9GiM3Hq2"
+    "Fv85vTTEpX8DnmKZbcqLFyCz8jwV0R/Cs0oRjNGgpdXsUmvkeAkABTnfxKyQyQ/RgzEFVJVHQUrhhiFg5VuDk1OmwLVuAC5IiSHY"
+    "4kyIJ4XP0Riji7XTQxe3SnOyJ5tH5iOmIWrAS0eXCgLcF1oU701rXkNSDQ2A9FrBlSU4u4RH4WY0aol1bxTjBoD1l16WzSlfQ0OF"
+    "rIXNeaFKsbDRlKUifC6ecVd3GvF6pfT72pooLPyRSGr6hzv/rEimo4VizSHXkWPBuUrGRTLBDlNuLzqb0bZai7B/lJJQJmRgttEo"
+    "kAFAelWXLYcQ5no4Zs/nSzLF7ovftkQWqa9UvijLT3y+ryfOOHZw0o9alfcB1pZ+3hYxe7dum5cHcQlROJ6I6CMbWbWAC9s4ykMb"
+    "Gz2hWyybEBZlyjj18FMPiRQictNkPIPbhX8Ys0HJLkIoUIvc3dYUMGjgt8SIWVn0kmiD4jzmPInV2VJFRYUl9W5fVK3IIkhBLP0U"
+    "Q148YxtFsoG89cmJnsS+qsFNgBWcIUsW6zB6knqO2EFUzE9qe47fzu05LvX/cM9ZnJlKk5kvJ5Up5yLxrUgSpT5TlnHClCMbrFKv"
+    "iEgnizazjGA+EdTTPxunQ23H2UFtesiLXiyeUS9eqXneEwAWtkohU46JYSgaa6tg7kGY3/HKJSGzoZF5Oko2F+oIV9ur3PI8xIkQ"
+    "CmVPVw0ew64piFHhAG2TEnM91S4vFbQrVhfhHcq+Et/Wl+Yj4/wbGDLlJaRm641NpC5IJ9pTYA0PvSlz4fuziOLX2gp62w26rYqI"
+    "bRWJzFpUZUxunuxEvBFBJdl9qB5AIpJ9Ihz9ZLTImG95qwE7ssI+7r0RHpriNgN3Smedq1GXM9M45wl2HxQZxJOwyzCN5JMGdFcv"
+    "v3650IiSXVO/RnwZul6GG2UZfxvOJn39hV2L88jlgJKHIr5c52XQhHMgrUV5EcO6APkioKkU96rSH2Ec1wzD0fQ4sG2IR6w0qnFt"
+    "m0k2gIBBYON13x+P/JogEOs6m7+6+LZfRsCcQCHCQXsRFCqngRNLkRtAfOzx53vZnr8Q7m9v1OIVrInUGGOWPd39UH2Rn3wLNn3B"
+    "vUHza7tvXXJhjLeasDotlfhtpqYizZ1mlthnVgA0teTO87vvXrveat+6/cMX//Jv/tSdXUIR8vt/uSUR3P59ObzdvojokUiUoRR5"
+    "WhCeTd4sIDcEQ81nbrBTx7hFqgCXAefN0DJVhwMB9a4cfCW1FuKxpnmOpBfL17QY1zXLF5PPDhereDrZEo2aqk/hC+9mN8TnbrQ5"
+    "nVOt49puXBS2UPXjgWj1Xj6njgec0OZDeYjbDE5tmkZnTjXNCD0fSrOhHHds31WkjsJxaJ2YIegjvvHOMUsQ/+iYIRQt2bYNU+x4"
+    "sds9HUlnnU9ueboNSv/228o9QJxvBJlSZzI8rRml50A47wRrqW8R1vZTvtLQPHqpatVRplad1tPnqLFylos2S+jgpKpt7tGwN+Oc"
+    "DlIWayq0WgQjz/ZsgnfjnbhbfTeH7rMA8L4H0AI/VATcPAjv3VDdfbIAng0C8i4rKI1sH3EK2BVavLV81zJpE0cFkm11qNhqsPX0"
+    "OUao5myzBauSVsnYSBIHPy2WE0wWYWw4ZgurpI75olTVRq1TAC+pdy6qanIWg4+Uzmbdt+UvTg0OIGQiMKbP21ShIoiOfBI1jm5f"
+    "TjCqgSr4Qa2vgiCHhOAXzdedGOpchcUWAq9hG1NJEom/6Pz1Ew5dfqgdibiBzMErIuuGiqEqc4zxtmz3TLHZP83ncZOJvsxTe9OR"
+    "3Oqny9mU4RxjWxlbk1sy6TSHAX8gbi6ijHv0BCmHPqQQbf71hBeSB5Q+xRm+zIkXPiwuvzLwcZz6Qcl+WJR8bDbE4lxPOJMeEJFn"
+    "k4h6WgTB8+8DsBZnGVmQSAPessoWJY7PqaBidQplsWrLZ1aajrcgFQln5TQPB4pd0p24CEoyGE16mMscVvhmimeMQum90pVRl7is"
+    "lKOBMxohMP2RdQm41ZA6CNUAQXoPPcrua5v8/+8gd+KUfo/n9uPV+e6W9cKrknzdui7QcGJFZzcgqfkBmwB0CRI+S6rq4n5+dpDy"
+    "GeEad7+4hB4z2t7Nc7qluazlbO5vy+PZ1h6B268pSanZQy6Ftz/PvoObTLdLW9evt9sWd6a73ehF2KTjqno+0fwzcVW9qFokppdk"
+    "GNfVl3JcPRWQlVM35vkSi4nAlWJ3sXR4Rp2UseSaOL7F/vq15hqs/FNGHaW8VPW18O7AnEoMDdSowroJ0l2BUMzK2w3tOdVZmcGM"
+    "CksZwxqqLO1mzKtQpaahq0p/Xmmn421Th/K+yZwKKbHr0+K8pFFZ6U1jK42dmPZcNjFMG4tNrNwfhWelPXc7o1plxXle6Rve/6jC"
+    "lZ1g1akgnQBVWKd7wAWvrqRxIHCYTBUMOV/VW02PW1Kfq3BwmNdMZGcquKecOuSJ70Tknqs0isbJSihhn8hroBgVRSVX0Qltqrrr"
+    "U9HTqnzg3PKrOyTYJDafYT/KoKy0I1XtehhPGdsoNbHsOp3zfbl5gLQoDsIGcbg1gakfC/NylE2XOnztyYyaj9mVdyDvd3eOCZLJ"
+    "TNzDeyRTc9YxSl36HKW9RogjgVa5T8m4ikwz8oGtidLBt2Q4hO/GZtlxNEaiQI1EKHgI9s5bnOyaookz9TbwcK55lkL+ZP04Xn8j"
+    "xDJqB6ueMgjryepaE4S/6wiWKyJAkeMbWW3exZdwFxF3cNZS3PpWosIVoXRsUQg9Ox68KXIt6giWfii1Lb66Ygc1TLgafTRSvJcR"
+    "rXTOsdL/3HeinNUEfq4L36pc3SOSaqmurF7to657fiKMTp2eB7OlXFpwPZXW26oE5vFA3+eb5w+ctyDKDFBrtHdcuvJHJgp3PX+b"
+    "YqHqXl7IXo8psxgPqoNOvsrllPMePsoDh84v51lVB1fGiGhtKcOK9zWIu+iIUZf+4PjHi97pU6dO6QQ8U2wpkzlFLNdTKa6UqSV/"
+    "io11LimdFy6TRhWxrBidHkiGeZkmkMReCTQxeMNi6xV5IDbbLyIVRWCsCN2lwFiJs3I0plqvMyqlGvSKThMxqgwkms/nxCoWXbWE"
+    "y55TyYsYsShMLRLq9ykKSDVfxQOlmZ9ql8/oZvsqGlBWbdhyaDEVcM9DC8+tanCKnndce+AuICYeDLr78jz8A8ekK008nEg/xDR7"
+    "CNfGkZx8D4o8X86aaidf0wScOwkXmYiNk7FpQtrJjw2u7dLhmBaSJqyPwvHmIGQLbM1rGdaZ5CyM963b7Sp3BCoQd/1qqg4GKO5f"
+    "5zrUBox82osHZeaNB74F2MvjnDNOIolGmpfZONeWYZHTDntngffqqbYOX9cHxAxQ9bx5nhSlXHOFzFeKOrUPRSgYKYpUvL4vslmU"
+    "I+f18TXklGMv9EFx25h2jwhTXfpwsozysiuRqH63ih6VsjPZFV4K8b5BMKoitYLRFKLAWhGIiOeI6b3ICzBmocdOBKahVJnpL1Bc"
+    "tT+lUeTUjQqVb0VPFDXYUgaXC4kcbeNwr1UUCjyDi4mF69lXpHkeKA6uSFsKnl2X9ShtlJ/6leBuo5WyjOnukY+qHhEkmpzQeRx0"
+    "ndO3QY5C5wvzmLnEXhdjWPI7yjFwliZaC9+kMTR81UktSNWfaXWzFMltnVuTmiyOw2EAxvSjSk71uDbRwExWOWevxqq2sXMaVq2L"
+    "tEnOSsGIaSPZPcj0pm4l1Zwkw7DXi3lVGiHZJTVBqBpcFqM6KyU5ap+odrdwHmqCXAInhg02AQ2cG7Eh2MgEpotjvjCTuuudHSTd"
+    "+TnsJiSU+Yh89P4y7UIgxPzq/wlLwkcq3k3o0ndramH+mtdRXMg5AvFQF3NaG04CjV0HCeyemOZqUJwNkCCBXozkgr6UAcNreK31"
+    "wp5M0+Css1zECi1+tmvNFGtdd1ssuqkNhotxokMXbzfYMshDZJZ0HIOqRaO1LAqPob5qL2v6gDF6PfIB9HrMuL0eGUK9nmTeNIwh"
+    "NzY4bdL5PYyYMJPaK/8Gv8yXukrPAAA="
+)
+
+BIG_BLOCK = '''\
+    // >>> gokko-agent: agent status
+    // ═════════════ AGENT STATUS (OpenCode) ═════════════
+    // Managed by `gokko-agent apply`; re-applied after Gokko updates.
+    // One helper call per refresh; it reads the local OpenCode API and returns
+    // { state, status, action, session, file, fileLabel, fileIsDir }.
+    // Nothing is polled while the menu is closed.
+    readonly property string agentHelper: Quickshell.env("HOME") + "/.config/macbar/agent-status.py"
+    property string agentState: "unknown"       // busy | idle | offline | unknown
+    property string agentStatus: "неизвестно"
+    property string agentAction: "—"
+    property string agentSession: ""
+    property string agentFile: ""               // absolute path of the file/folder in use
+    property string agentFileLabel: ""          // short name shown in the menu (already elided)
+    property bool agentFileIsDir: false
+    property int agentRev: 0                    // bump = menu model was refreshed
+
+    // reveal the current file in the desktop file manager (select it in its folder)
+    function revealAgentFile() {
+        var p = root.agentFile;
+        if (!p) return;
+        var u = "file://" + encodeURI(p).replace(/#/g, "%23").replace(/[?]/g, "%3F");
+        if (root.agentFileIsDir) Quickshell.execDetached(["nautilus", u]);
+        else Quickshell.execDetached(["nautilus", "--select", u]);
+    }
+
+    function refreshAgent() { if (!agentProc.running) agentProc.running = true; }
+    Process {
+        id: agentProc
+        command: ["python3", root.agentHelper]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                var o = null;
+                try { o = JSON.parse(text); } catch (err) { o = null; }
+                if (!o) return;
+                root.agentState = String(o.state || "offline");
+                root.agentStatus = String(o.status || "недоступен");
+                root.agentAction = String(o.action || "—");
+                root.agentSession = String(o.session || "");
+                root.agentFile = String(o.file || "");
+                root.agentFileLabel = String(o.fileLabel || "");
+                root.agentFileIsDir = o.fileIsDir === true;
+                root.agentRev++;
+            }
+        }
+    }
+    // <<< gokko-agent: agent status
+'''
+
+class PatchError(RuntimeError):
+    pass
+
+
+# ── QML patch pieces ────────────────────────────────────────────────────────
+def menu_branch(indent: str) -> str:
+    return (
+        indent + '} else if (name === "agent") {\n'
+        + indent + '    // gokko-agent: status + current action, then a clickable file row\n'
+        + indent + '    m.push(dis(mi("Статус: " + root.agentStatus, "", null), true));\n'
+        + indent + '    m.push(dis(mi(root.agentAction, "", null), true));\n'
+        + indent + '    if (root.agentFile !== "" && root.agentFileLabel !== "") {\n'
+        + indent + '        m.push(ico(mi(root.agentFileLabel, "", function () { root.revealAgentFile(); }),\n'
+        + indent + '                   root.agentFileIsDir ? "folder" : "doc"));\n'
+        + indent + '    }\n'
+    )
+
+
+def timer_block(indent: str) -> str:
+    return (
+        '\n' + indent + 'Timer {\n'
+        + indent + '    id: gokkoAgentTimer\n'
+        + indent + '    // gokko-agent: poll while the agent menu is open\n'
+        + indent + '    interval: 2000; repeat: true\n'
+        + indent + '    running: ui.pop === "agent"\n'
+        + indent + '    onRunningChanged: if (running) root.refreshAgent()\n'
+        + indent + '    onTriggered: root.refreshAgent()\n'
+        + indent + '}'
+    )
+
+
+def brace_span(text: str, open_index: int) -> int:
+    """Index just past the brace block starting at text[open_index] == '{'."""
+    depth = 0
+    i = open_index
+    quote = ""
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = len(text) if nl < 0 else nl
+            continue
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def remove_qml_block(text: str, start_pattern: str) -> str:
+    """Remove a brace-delimited QML block starting at `start_pattern`."""
+    match = re.search(start_pattern, text)
+    if not match:
+        return text
+    brace = text.find("{", match.start())
+    if brace < 0:
+        return text
+    end = brace_span(text, brace)
+    if text[end:end + 1] == "\n":
+        end += 1
+    return text[:match.start()] + text[end:]
+
+
+def remove_agent_branch(text: str) -> str:
+    """Remove ` else if (name === "agent") { ... }`, wherever it sits."""
+    match = re.search(
+        r'(?m)^(?P<i>[ \t]*)\}[ \t]*else if \(name === "agent"\)[ \t]*\{\n', text
+    )
+    if not match:
+        return text
+    brace = text.index("{", match.start())
+    end = brace_span(text, brace)
+    cut = match.start() + len(match.group("i")) + 1  # keep the leading '}'
+    return text[:cut] + text[end:]
+
+
+def strip_legacy(text: str) -> str:
+    """Remove the older hand-made version of the mod (no markers)."""
+    # old properties + revealAgentFile (up to the next stable property)
+    text = re.sub(
+        r'(?ms)^[ \t]*// ── Agent \(OpenCode\):.*?(?=^[ \t]*readonly property (?:string|var) accentChoices:)',
+        '',
+        text,
+    )
+    # old helper property + refreshAgent (up to the Process block)
+    text = re.sub(
+        r'(?ms)^[ \t]*// ═════════════ AGENT STATUS \(OpenCode\) ═════════════\n.*?(?=^[ \t]*Process \{)',
+        '',
+        text,
+    )
+    # old Process block
+    text = remove_qml_block(text, r'(?m)^[ \t]*Process \{\n[ \t]*id: agentProc')
+    return text
+
+
+def remove_timers(text: str) -> str:
+    patterns = (
+        r'(?m)^[ \t]*Timer \{\n[ \t]*id: gokkoAgentTimer\n',
+        r'(?m)^[ \t]*Timer \{\n[ \t]*interval: 2000; repeat: true\n[ \t]*running: ui\.pop === "agent"\n',
+    )
+    for _ in range(4):
+        before = text
+        for pattern in patterns:
+            text = remove_qml_block(text, pattern)
+        if text == before:
+            break
+    return text
+
+
+def strip_text(text: str) -> str:
+    """Remove every trace of the mod, leaving the upstream QML intact."""
+    text = strip_legacy(text)
+    text = re.sub(
+        r'(?ms)^[ \t]*// >>> gokko-agent: agent status\n.*?^[ \t]*// <<< gokko-agent: agent status\n',
+        '',
+        text,
+    )
+    # menu title + its comment
+    text = re.sub(
+        r'(?m)^[ \t]*// (?:gokko-agent: menu title|agent: same delegate/layout)[^\n]*\n',
+        '', text,
+    )
+    text = re.sub(r'(?m)^[ \t]*\{ id: "agent", label: "Агент" \},?[ \t]*\n', '', text)
+    # if help is now the last entry, drop the comma that was needed for agent
+    text = re.sub(
+        r'(?m)^(?P<i>[ \t]*)(\{ id: "help",[^\n]*?)\},[ \t]*\n(?P<j>[ \t]*)\]',
+        r'\g<i>\g<2>}\n\g<j>]',
+        text,
+    )
+    # agent menu branch
+    text = remove_agent_branch(text)
+    # isMenu arrays
+    text = re.sub(
+        r'\["apple"[^\]]*\]',
+        lambda m: m.group(0).replace(', "agent"', '').replace('"agent", ', ''),
+        text,
+    )
+    # openPop refresh
+    text = re.sub(r'(?m)^[ \t]*if \(name === "agent"\) root\.refreshAgent\(\);\n', '', text)
+    # Connections handler
+    text = re.sub(r'(?m)^[ \t]*function onAgentRevChanged\(\)[^\n]*\n', '', text)
+    # timer (new and old)
+    text = remove_timers(text)
+    # collapse the blank line left behind by the legacy status block
+    text = re.sub(r'\n{3,}([ \t]*// ═+ SETTINGS PERSISTENCE)', r'\n\n\1', text)
+    # any leftover comments
+    text = re.sub(r'(?m)^[ \t]*// gokko-agent[^\n]*\n', '', text)
+    return text
+
+
+def ensure_menu_title(text: str) -> str:
+    if re.search(r'\{ id: "agent", label: "Агент" \}', text):
+        return text
+    match = re.search(r'(?m)^(?P<i>[ \t]*)\{ id: "help",.*\}[ \t]*(?P<comma>,?)[ \t]*$', text)
+    if not match:
+        raise PatchError('menuTitles: не найдена строка { id: "help" ... }')
+    indent = match.group('i')
+    help_line = match.group(0).rstrip()
+    if not help_line.endswith(','):
+        help_line += ','
+    rest = text[match.end():]
+    next_line = next((line for line in rest.splitlines() if line.strip()), '')
+    comma = '' if next_line.strip().startswith(']') else ','
+    insert = (
+        '\n' + indent + '// gokko-agent: menu title\n'
+        + indent + '{ id: "agent", label: "Агент" }' + comma
+    )
+    return text[:match.start()] + help_line + insert + text[match.end():]
+
+
+def ensure_menu_branch(text: str) -> str:
+    if re.search(r'\}\s*else if \(name === "agent"\)', text):
+        return text
+    match = re.search(r'(?m)^(?P<i>[ \t]*)\} else if \(name === "help"\) \{', text)
+    if not match:
+        raise PatchError('menuModelFor: не найдена ветка } else if (name === "help")')
+    indent = match.group('i')
+    return text[:match.start()] + menu_branch(indent) + match.group(0) + text[match.end():]
+
+
+def ensure_is_menu(text: str) -> str:
+    """Add "agent" to every menu-name array that starts with "apple"."""
+    def add_agent(match: re.Match) -> str:
+        arr = match.group(0)
+        if '"agent"' in arr:
+            return arr
+        return arr.replace('"help"', '"help", "agent"', 1)
+
+    patched = re.sub(r'\["apple"[^\]]*\]', add_agent, text)
+    arrays = re.findall(r'\["apple"[^\]]*\]', patched)
+    if not arrays or any('"agent"' not in a for a in arrays):
+        raise PatchError('isMenu/openPop: не найден список меню с "help"')
+    return patched
+
+
+def ensure_refresh(text: str) -> str:
+    line = 'if (name === "agent") root.refreshAgent();'
+    if line in text:
+        return text
+    match = re.search(
+        r'(?m)^(?P<i>[ \t]*)if \(\["apple".*?\]\.indexOf\(name\) >= 0\) menuModel = root\.menuModelFor\(name\);[ \t]*$',
+        text,
+    )
+    if not match:
+        raise PatchError('openPop: не найдена строка menuModel = root.menuModelFor(name)')
+    return text[:match.end()] + '\n' + match.group('i') + line + text[match.end():]
+
+
+def ensure_connections(text: str) -> str:
+    pattern = re.compile(
+        r'(?ms)^(?P<i>[ \t]*)Connections \{\n'
+        r'(?P=i)    target: root\n'
+        r'(?P=i)    function onActiveWinChanged\(\)[^\n]*\n'
+        r'(?P<body>(?:(?P=i)    function [^\n]*\n)*)'
+        r'(?P=i)\}'
+    )
+    match = pattern.search(text)
+    if not match:
+        raise PatchError('menu Connections: не найден блок target: root / onActiveWinChanged')
+    indent = match.group('i')
+    block = match.group(0)
+    if 'onAgentRevChanged' not in block:
+        lines = block.splitlines()
+        closing = lines.pop()
+        lines.append(
+            indent + '    function onAgentRevChanged() { '
+            'if (ui.pop === "agent") ui.menuModel = root.menuModelFor("agent"); }'
+        )
+        lines.append(closing)
+        block = '\n'.join(lines)
+    text = text[:match.start()] + block + text[match.end():]
+    if 'id: gokkoAgentTimer' not in text and 'running: ui.pop === "agent"' not in text:
+        end = match.start() + len(block)
+        text = text[:end] + timer_block(indent) + text[end:]
+    return text
+
+
+def insert_big_block(text: str) -> str:
+    if '// >>> gokko-agent: agent status' in text:
+        text = re.sub(
+            r'(?ms)^[ \t]*// >>> gokko-agent: agent status\n.*?^[ \t]*// <<< gokko-agent: agent status\n',
+            '',
+            text,
+        )
+    anchor = '    // ═════════════ SETTINGS PERSISTENCE ═════════════'
+    index = text.find(anchor)
+    if index < 0:
+        match = re.search(r'(?m)^[ \t]*// ═+ SETTINGS PERSISTENCE', text)
+        if not match:
+            raise PatchError('не найден якорь SETTINGS PERSISTENCE для блока агента')
+        index = match.start()
+    return text[:index] + BIG_BLOCK + text[index:]
+
+
+def patch_text(text: str) -> str:
+    text = strip_text(text)
+    text = insert_big_block(text)
+    text = ensure_menu_title(text)
+    text = ensure_menu_branch(text)
+    text = ensure_is_menu(text)
+    text = ensure_refresh(text)
+    text = ensure_connections(text)
+    return text
+
+
+def is_patched(text: str) -> bool:
+    return 'gokko-agent' in text or 'id: "agent", label: "Агент"' in text
+
+
+# ── filesystem helpers ──────────────────────────────────────────────────────
+def find_source(explicit: str | None) -> Path:
+    if explicit:
+        path = Path(explicit).expanduser()
+        if not path.is_file():
+            raise SystemExit(f"{APP}: нет файла {path}")
+        return path
+    for candidate in SOURCE_CANDIDATES:
+        if candidate and candidate.is_file():
+            return candidate
+    raise SystemExit(f"{APP}: не найден MacBar.qml Gokko. Укажите --source PATH.")
+
+
+def find_store() -> Path | None:
+    try:
+        data = json.loads(BARSTYLES_JSON.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    entries = data if isinstance(data, list) else data.get("barstyles", [])
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("id") != "gokko":
+            continue
+        view = entry.get("view")
+        if not view:
+            continue
+        path = STORE_ROOT / view / "upstream/MacBar.qml"
+        if path.is_file():
+            return path
+    return None
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Unique per process: a path-unit run and a timer run must never share a
+    # temporary file, even if systemd happens to overlap them.
+    tmp = path.with_name(f".{path.name}.{APP}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    try:
+        os.chmod(tmp, path.stat().st_mode)
+    except OSError:
+        os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def save_pristine(text: str) -> None:
+    if is_patched(text):
+        return
+    if BACKUP.exists():
+        try:
+            if BACKUP.read_text(encoding="utf-8") == text:
+                return
+        except OSError:
+            pass
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write(BACKUP, text)
+
+
+def install_helper(quiet: bool = False) -> bool:
+    try:
+        raw = gzip.decompress(base64.b64decode(HELPER_B64, validate=True)).decode("utf-8")
+    except Exception as exc:  # noqa: BLE001 - a broken embedded blob must not traceback
+        raise SystemExit(f"{APP}: встроенный helper повреждён: {exc}")
+    old = None
+    if HELPER.exists():
+        try:
+            old = HELPER.read_text(encoding="utf-8")
+        except OSError:
+            old = None
+    if old == raw:
+        return False
+    if old is not None:
+        backup = HELPER.with_suffix(".py.gokko-agent.bak")
+        if not backup.exists():
+            try:
+                shutil.copy2(HELPER, backup)
+            except OSError:
+                pass
+    atomic_write(HELPER, raw)
+    os.chmod(HELPER, 0o755)
+    if not quiet:
+        print(f"helper: {HELPER}")
+    return True
+
+
+def patch_file(path: Path, dry_run: bool = False, quiet: bool = False) -> bool:
+    # A style updater may truncate/replace the file in two steps; give it a
+    # moment instead of failing the systemd unit on the first empty read.
+    for attempt in range(4):
+        try:
+            old = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise PatchError(f"не читается {path}: {exc}")
+        if old.strip():
+            break
+        if attempt == 3:
+            raise PatchError(f"пустой файл {path} (обновление ещё идёт?)")
+        time.sleep(1.0)
+    new = patch_text(old)
+    changed = new != old
+    if changed and not dry_run:
+        save_pristine(old)
+        atomic_write(path, new)
+    if not quiet:
+        if changed:
+            print(f"{path}: {'будет обновлён' if dry_run else 'обновлён'}")
+        else:
+            print(f"{path}: уже пропатчен")
+    return changed
+
+
+def reload_shell(quiet: bool = False) -> None:
+    if not shutil.which("ryoku"):
+        return
+    if not quiet:
+        print("ryoku reload…")
+    try:
+        subprocess.run(["ryoku", "reload"], check=False, timeout=45)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"{APP}: ryoku reload не удался: {exc}", file=sys.stderr)
+
+
+# ── systemd auto-patch ──────────────────────────────────────────────────────
+def exec_path() -> str:
+    path = Path(sys.argv[0]).resolve()
+    if path.is_file():
+        return str(path)
+    return str(HOME / ".local/bin" / APP)
+
+
+def systemd_quote(path: str) -> str:
+    # systemd ExecStart treats spaces specially and % as a specifier.
+    return path.replace("\\", "\\\\").replace(" ", "\\x20").replace("%", "%%")
+
+
+def write_if_changed(path: Path, content: str) -> bool:
+    try:
+        if path.read_text(encoding="utf-8") == content:
+            return False
+    except OSError:
+        pass
+    atomic_write(path, content)
+    return True
+
+
+def auto_install(quiet: bool = False) -> None:
+    SYSTEMD_DIR.mkdir(parents=True, exist_ok=True)
+    service = f"""[Unit]
+Description=Re-apply the Gokko Agent mod after Gokko updates
+
+[Service]
+Type=oneshot
+ExecStart={systemd_quote(exec_path())} --quiet apply
+Nice=10
+MemoryMax=200M
+MemoryHigh=150M
+"""
+    # Instant reaction to a Gokko update. systemd.path is event driven, so it
+    # costs nothing while idle (unlike a polling timer).
+    path_unit = """[Unit]
+Description=Watch the Gokko style and re-apply the Agent mod
+
+[Path]
+PathChanged=%h/.local/share/ryoku/barstyles/gokko/upstream/MacBar.qml
+PathModified=%h/.local/share/ryoku/barstyles/gokko/upstream/MacBar.qml
+PathChanged=%h/.local/share/ryoku/barstyles/gokko
+PathChanged=%h/.local/share/ryoku/barstyles/gokko/upstream
+PathChanged=%h/.local/state/ryoku/store/barstyle-views/gokko
+PathChanged=%h/.local/state/ryoku/store/barstyles.json
+PathModified=%h/.local/state/ryoku/store/barstyles.json
+PathChanged=%h/.cache/ryoku/ryostore/barstyles/gokko/upstream/MacBar.qml
+Unit=gokko-agent.service
+
+[Install]
+WantedBy=default.target
+"""
+    # Safety net in case a file is rewritten in a way the path unit cannot see.
+    timer = """[Unit]
+Description=Periodic check that the Gokko Agent mod is still applied
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=10min
+AccuracySec=30s
+Persistent=true
+Unit=gokko-agent.service
+
+[Install]
+WantedBy=timers.target
+"""
+    write_if_changed(SERVICE, service)
+    write_if_changed(PATH_UNIT, path_unit)
+    write_if_changed(TIMER, timer)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    subprocess.run(
+        ["systemctl", "--user", "enable", "--now", "gokko-agent.path", "gokko-agent.timer"],
+        check=False,
+    )
+    # clear a previous failure and prove the unit works right away
+    subprocess.run(["systemctl", "--user", "reset-failed", "gokko-agent.service"], check=False)
+    subprocess.run(["systemctl", "--user", "start", "gokko-agent.service"], check=False)
+    if not quiet:
+        print(f"auto-patch: {PATH_UNIT} (мгновенно) + проверка каждые 10 мин")
+
+
+def auto_remove(quiet: bool = False) -> None:
+    subprocess.run(
+        ["systemctl", "--user", "disable", "--now", "gokko-agent.path", "gokko-agent.timer"],
+        check=False,
+    )
+    for path in (PATH_UNIT, TIMER, SERVICE):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"{APP}: не удалось удалить {path}: {exc}", file=sys.stderr)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    if not quiet:
+        print("auto-patch: выключен")
+
+
+def unit_state(unit: str) -> str:
+    active = subprocess.run(
+        ["systemctl", "--user", "is-active", unit],
+        capture_output=True, text=True, check=False,
+    ).stdout.strip()
+    enabled = subprocess.run(
+        ["systemctl", "--user", "is-enabled", unit],
+        capture_output=True, text=True, check=False,
+    ).stdout.strip()
+    return f"{active or 'unknown'}/{enabled or 'unknown'}"
+
+
+def timer_state() -> str:
+    try:
+        return (
+            "path " + unit_state("gokko-agent.path")
+            + " · timer " + unit_state("gokko-agent.timer")
+        )
+    except OSError:
+        return "systemd недоступен"
+
+
+# ── commands ────────────────────────────────────────────────────────────────
+def cmd_apply(args: argparse.Namespace) -> int:
+    source = find_source(args.source)
+    store = None if args.no_store else (Path(args.store).expanduser() if args.store else find_store())
+    if not args.quiet:
+        print(f"source: {source}")
+        if store:
+            print(f"store : {store}")
+    changed = False
+    try:
+        if not args.dry_run:
+            changed = install_helper(args.quiet) or changed
+        changed = patch_file(source, args.dry_run, args.quiet) or changed
+        if store and store.exists():
+            changed = patch_file(store, args.dry_run, args.quiet) or changed
+    except PatchError as exc:
+        print(f"{APP}: {exc}", file=sys.stderr)
+        return 2
+    if changed:
+        if not args.dry_run and not args.no_reload:
+            reload_shell(args.quiet)
+    elif not args.quiet:
+        print("изменений нет")
+    return 0
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    code = cmd_apply(args)
+    if code:
+        return code
+    if not args.no_auto:
+        auto_install(args.quiet)
+    if not args.quiet:
+        print("готово. Откройте меню «Агент» в панели.")
+    return 0
+
+
+def restore_file(path: Path, dry_run: bool, quiet: bool) -> bool:
+    """Strip the mod from one file, falling back to the pristine backup."""
+    try:
+        old = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"{APP}: {exc}", file=sys.stderr)
+        return False
+    try:
+        new = strip_text(old)
+    except PatchError:
+        new = old
+    if new != old:
+        if not dry_run:
+            atomic_write(path, new)
+        if not quiet:
+            print(f"{path}: {'будет очищен' if dry_run else 'очищен'}")
+        return True
+    if not is_patched(old):
+        if not quiet:
+            print(f"{path}: уже чистый")
+        return False
+    # Still recognisably patched but strip_text could not rewrite it: restore
+    # the known-good upstream copy instead of leaving a broken file.
+    if BACKUP.exists():
+        text = BACKUP.read_text(encoding="utf-8")
+        if not dry_run:
+            atomic_write(path, text)
+        if not quiet:
+            print(f"{path}: восстановлен из {BACKUP}")
+        return True
+    print(f"{APP}: {path}: не удалось снять патч", file=sys.stderr)
+    return False
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    source = find_source(args.source)
+    store = None if args.no_store else (Path(args.store).expanduser() if args.store else find_store())
+    if not args.no_auto:
+        auto_remove(args.quiet)
+    changed = restore_file(source, args.dry_run, args.quiet)
+    if store and store.exists():
+        changed = restore_file(store, args.dry_run, args.quiet) or changed
+    if changed and not args.dry_run and not args.no_reload:
+        reload_shell(args.quiet)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    source = find_source(args.source)
+    store = find_store()
+    try:
+        text = source.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"source: {source}: {exc}")
+        return 1
+    print(f"source : {source}")
+    print(f"patched: {'да' if is_patched(text) else 'нет'}")
+    if store:
+        try:
+            stext = store.read_text(encoding="utf-8")
+            print(f"store  : {store}")
+            print(f"patched: {'да' if is_patched(stext) else 'нет'}")
+        except OSError as exc:
+            print(f"store  : {store}: {exc}")
+    else:
+        print("store  : не найден активный view Gokko")
+    print(f"helper : {HELPER} ({'есть' if HELPER.exists() else 'нет'})")
+    print(f"auto   : {timer_state()}")
+    print(f"backup : {BACKUP} ({'есть' if BACKUP.exists() else 'нет'})")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    source = find_source(args.source)
+    store = find_store()
+    print(f"source : {source}")
+    print(f"store  : {store or '—'}")
+    print(f"helper : {HELPER} ({'есть' if HELPER.exists() else 'нет'})")
+    try:
+        text = source.read_text(encoding="utf-8")
+        patched = patch_text(text)
+        print(f"anchors: ok ({len(text)} → {len(patched)} байт)")
+        if is_patched(text):
+            print("state  : уже пропатчен")
+        else:
+            print("state  : чистый upstream, патч применится")
+    except (OSError, PatchError) as exc:
+        print(f"anchors: ОШИБКА: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def add_common_flags(parser: argparse.ArgumentParser, suppressed: bool = False) -> None:
+    # When copied onto subcommands, defaults must not overwrite values already
+    # parsed before the command name (`gokko-agent --quiet apply`).
+    default = argparse.SUPPRESS if suppressed else None
+    store_true = {"action": "store_true"}
+    if suppressed:
+        store_true["default"] = argparse.SUPPRESS
+    parser.add_argument("--source", default=default, help="MacBar.qml to patch")
+    parser.add_argument("--store", default=default, help="store-view MacBar.qml to patch")
+    parser.add_argument(
+        "--no-store", help="do not patch the store view", **store_true
+    )
+    parser.add_argument("--no-reload", help="do not run ryoku reload", **store_true)
+    parser.add_argument("--no-auto", help="do not install the watcher", **store_true)
+    parser.add_argument("--dry-run", help="write nothing", **store_true)
+    parser.add_argument("--quiet", help="only errors", **store_true)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=APP, description="Install/update the OpenCode Agent menu in Gokko."
+    )
+    add_common_flags(parser)
+    sub = parser.add_subparsers(dest="command")
+
+    commands = [
+        ("install", "install/refresh the mod and the auto-patch watcher"),
+        ("apply", "patch now (used by systemd)"),
+        ("status", "show patch/helper/watcher state"),
+        ("doctor", "check anchors without writing"),
+        ("auto-install", "install/enable the systemd units"),
+        ("auto-remove", "disable/remove the systemd units"),
+        ("uninstall", "remove the mod and restore the QML"),
+    ]
+    for name, help_text in commands:
+        command = sub.add_parser(name, help=help_text)
+        add_common_flags(command, suppressed=True)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        args.command = "install"
+    if args.command == "install":
+        return cmd_install(args)
+    if args.command == "apply":
+        return cmd_apply(args)
+    if args.command == "status":
+        return cmd_status(args)
+    if args.command == "doctor":
+        return cmd_doctor(args)
+    if args.command == "auto-install":
+        auto_install(args.quiet)
+        return 0
+    if args.command == "auto-remove":
+        auto_remove(args.quiet)
+        return 0
+    if args.command == "uninstall":
+        return cmd_uninstall(args)
+    parser.error(f"unknown command: {args.command}")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
